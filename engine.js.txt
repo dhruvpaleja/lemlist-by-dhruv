@@ -1,0 +1,120 @@
+// Reach-out scheduler for growth-led outbound. Everything here is invented:
+// the accounts, the people, the campaigns and every rate. The point is the rules,
+// not the numbers.
+
+function rng(seed) { let s = seed >>> 0; return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296); }
+
+const NAMES = ["Arbor", "Bramble", "Cinder", "Dovetail", "Ember", "Fernway", "Gable", "Harbor", "Inkwell", "Juniper", "Kestrel", "Lumen", "Meridian", "Nimbus", "Orchard", "Pebble", "Quill", "Rivet", "Saltbox", "Tandem", "Umber", "Vantage", "Willow", "Yarrow"];
+const KINDS = ["Labs", "Studio", "HQ"];
+export const SEGMENTS = { founder: "Founders, 1-10 people", team: "Small teams, 11-50", ic: "ICs inside 500+ companies" };
+
+export const ACCOUNTS = (() => {
+  const r = rng(7), out = [];
+  for (let i = 0; i < 48; i++) {
+    const seg = i % 3 === 0 ? "founder" : i % 3 === 1 ? "team" : "ic";
+    const n = seg === "founder" ? 1 + (r() < 0.4 ? 1 : 0) : seg === "team" ? 2 + (r() < 0.5 ? 1 : 0) : 3;
+    const people = Array.from({ length: n }, (_, k) => ({ id: `a${i}p${k}`, unsub: r() < 0.06 }));
+    const status = r() < 0.12 ? "bdr" : r() < 0.08 ? "customer" : "open";
+    out.push({ id: `a${i}`, name: `${NAMES[i % 24]} ${KINDS[Math.floor(i / 24) + (i % 2)] || "Labs"}`, seg, people, status });
+  }
+  return out;
+})();
+
+export const CAMPAIGNS = [
+  { id: "A", name: "Your first 10 meetings", seg: ["founder"], perWeek: 6, r0: 0.032, color: "#3d5cf5" },
+  { id: "B", name: "Three tools into one", seg: ["team"], perWeek: 8, r0: 0.024, color: "#ec6181" },
+  { id: "C", name: "Your own pipeline, on a free trial", seg: ["ic"], perWeek: 9, r0: 0.018, color: "#10a37f" },
+  { id: "D", name: "Email plus LinkedIn, one sequence", seg: ["founder", "team", "ic"], perWeek: 10, r0: 0.021, color: "#f0a020" },
+];
+export const WEEKS = 12;
+export const DEFAULT_RULES = { gapDays: 14, perAccountWeek: 2, skipBdr: true, skipBlocked: true, retireAt: 0.6, decay: 0.86 };
+export const NO_RULES = { gapDays: 0, perAccountWeek: 99, skipBdr: false, skipBlocked: false, retireAt: 0, decay: 0.86 };
+
+/* plan 12 weeks: each campaign walks its segment in order; the rules defer or skip */
+export function plan(rules = DEFAULT_RULES) {
+  const sends = [], held = { gap: 0, account: 0, bdr: 0, blocked: 0 };
+  const lastTouch = {}, cursor = {}, angle = {};
+  CAMPAIGNS.forEach((c) => { cursor[c.id] = 0; angle[c.id] = { v: 1, weeks: 0, history: [] }; });
+  const pool = (c) => ACCOUNTS.filter((a) => c.seg.includes(a.seg)).flatMap((a) => a.people.map((p) => ({ a, p })));
+  for (let w = 0; w < WEEKS; w++) {
+    const perAcc = {};
+    for (const c of CAMPAIGNS) {
+      const P = pool(c); let sent = 0, tries = 0;
+      // angle fatigue: reply rate decays with each week it runs; retire and swap when it drops too far
+      const ag = angle[c.id];
+      const rate = c.r0 * Math.pow(rules.decay, ag.weeks);
+      if (rules.retireAt && rate < c.r0 * rules.retireAt) { ag.v += 1; ag.weeks = 0; }
+      while (sent < c.perWeek && tries < P.length) {
+        const { a, p } = P[cursor[c.id] % P.length]; cursor[c.id]++; tries++;
+        if (rules.skipBlocked && (p.unsub || a.status === "customer")) { held.blocked++; continue; }
+        if (rules.skipBdr && a.status === "bdr") { held.bdr++; continue; }
+        const day = w * 7 + (CAMPAIGNS.indexOf(c) % 5);
+        if (lastTouch[p.id] !== undefined && day - lastTouch[p.id] < rules.gapDays) { held.gap++; continue; }
+        if ((perAcc[a.id] || 0) >= rules.perAccountWeek) { held.account++; continue; }
+        lastTouch[p.id] = day; perAcc[a.id] = (perAcc[a.id] || 0) + 1;
+        sends.push({ w, day, c: c.id, a: a.id, p: p.id, v: ag.v });
+        sent++;
+      }
+      ag.history.push({ w, v: ag.v, rate: c.r0 * Math.pow(rules.decay, ag.weeks) });
+      ag.weeks++;
+    }
+  }
+  return { sends, held, angles: angle };
+}
+
+/* problems in a plan, judged by the DEFAULT rules whatever the plan was built with */
+export function audit(p) {
+  const R = DEFAULT_RULES, issues = [];
+  const byPerson = {};
+  for (const s of p.sends) (byPerson[s.p] ||= []).push(s);
+  for (const list of Object.values(byPerson)) {
+    list.sort((x, y) => x.day - y.day);
+    for (let i = 1; i < list.length; i++) if (list[i].day - list[i - 1].day < R.gapDays) issues.push({ kind: "gap", ...list[i] });
+  }
+  const accWeek = {};
+  for (const s of p.sends) { const k = s.a + ":" + s.w; (accWeek[k] ||= []).push(s); }
+  for (const list of Object.values(accWeek)) if (list.length > R.perAccountWeek) list.slice(R.perAccountWeek).forEach((s) => issues.push({ kind: "account", ...s }));
+  const acc = Object.fromEntries(ACCOUNTS.map((a) => [a.id, a]));
+  const person = Object.fromEntries(ACCOUNTS.flatMap((a) => a.people.map((x) => [x.id, x])));
+  for (const s of p.sends) {
+    if (acc[s.a].status === "bdr") issues.push({ kind: "bdr", ...s });
+    if (acc[s.a].status === "customer" || person[s.p].unsub) issues.push({ kind: "blocked", ...s });
+  }
+  return issues;
+}
+
+export const KIND_TEXT = {
+  gap: "same person twice inside 14 days",
+  account: "more than 2 people at one company in a week",
+  bdr: "account already in a sales-led BDR sequence",
+  blocked: "customer or unsubscribed person",
+};
+
+/* grid: account x week -> touches + worst issue */
+export function grid(p) {
+  const iss = audit(p), bad = {};
+  for (const i of iss) bad[i.a + ":" + i.w] = i.kind;
+  const cells = {};
+  for (const s of p.sends) { const k = s.a + ":" + s.w; (cells[k] ||= { n: 0, c: s.c }).n++; }
+  return { cells, bad, issues: iss };
+}
+
+export function coverage(p) {
+  const touched = new Set(p.sends.map((s) => s.a));
+  const eligible = ACCOUNTS.filter((a) => a.status === "open");
+  return { touched: eligible.filter((a) => touched.has(a.id)).length, eligible: eligible.length };
+}
+
+export function runChecks(rules) {
+  const p = plan(rules), iss = audit(p), cov = coverage(p);
+  const count = (k) => iss.filter((i) => i.kind === k).length;
+  const worst = Math.min(...CAMPAIGNS.map((c) => Math.min(...p.angles[c.id].history.map((h) => h.rate / c.r0))));
+  return [
+    { name: "Nobody hears from us twice inside 14 days", pass: count("gap") === 0, detail: `${count("gap")} repeat touches` },
+    { name: "No company gets more than 2 of its people in the same week", pass: count("account") === 0, detail: `${count("account")} extra people` },
+    { name: "Growth outbound stays out of accounts the BDR team is working", pass: count("bdr") === 0, detail: `${count("bdr")} sends into BDR accounts` },
+    { name: "Customers and unsubscribed people are never contacted", pass: count("blocked") === 0, detail: `${count("blocked")} blocked sends` },
+    { name: "Every open account in the sample is touched at least once in 12 weeks", pass: cov.touched === cov.eligible, detail: `${cov.touched} of ${cov.eligible} accounts` },
+    { name: "Each angle is swapped before its reply rate falls under 60% of where it started", pass: worst >= 0.6, detail: `lowest point ${Math.round(worst * 100)}% of start` },
+  ];
+}
